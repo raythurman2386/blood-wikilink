@@ -1,0 +1,10 @@
+/// `wikilink`: Obsidian-style `[[target|alias]]` and `[[target#heading]]` parsing for
+/// Markdown sources, complementing Blood's `md` package with the Obsidian wikilink layer.
+/// Pure Blood (`caps: []`), byte-offset preserving, and fence/inline-code aware.
+Package {
+    name: "wikilink"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

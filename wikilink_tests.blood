@@ -1,0 +1,127 @@
+//! Unit tests for wikilink parsing, aliases, headings, escapes and code spans.
+
+namespace wikilink
+
+priv fn expect_heading(link: WikiLink, want: str) -> bool {
+    if link.heading is .Some(text) { text == want } else { false }
+}
+
+priv fn expect_alias(link: WikiLink, want: str) -> bool {
+    if link.alias is .Some(text) { text == want } else { false }
+}
+
+test "code spans and fences keep their brackets" {
+    let src = "a [[Real]] link\n\n`[[Not]]` and ``[[AlsoNot]]``\n\n```\n[[Fenced]]\n```\n\nend [[Last]]\n"
+    let links = parse_links(src)
+    assert links.len() == 2
+    assert links[0].target == "Real"
+    assert links[1].target == "Last"
+}
+
+test "aliases headings and self links are parsed" {
+    let src = "[[Target#Part|the part]] and [[#Local]] and [[Target.md]]"
+    let links = parse_links(src)
+    assert links.len() == 3
+    assert links[0].target == "Target"
+    assert expect_heading(links[0], "Part")
+    assert expect_alias(links[0], "the part")
+    assert links[0].label() == "the part"
+    assert src[links[0].start..links[0].end] == "[[Target#Part|the part]]"
+    assert links[1].target == ""
+    assert expect_heading(links[1], "Local")
+    assert links[1].label() == "Local"
+    assert links[2].target == "Target"
+    assert links[2].label() == "Target"
+    assert src[links[2].start..links[2].end] == "[[Target.md]]"
+}
+
+test "escapes skip the next character" {
+    assert parse_links(r"\[[No]]").len() == 0
+    assert parse_links(r"\[[No]] [[Yes]]").len() == 1
+    assert parse_links(r"\\[[Yes]]").len() == 1
+    assert parse_links(r"\\[[Yes]]")[0].target == "Yes"
+    assert parse_links("plain \\").len() == 0
+}
+
+test "inline code with matching tick runs is skipped" {
+    let src = "a `[[No]]` b ``[[No2]]`` c [[Yes]]"
+    let links = parse_links(src)
+    assert links.len() == 1
+    assert links[0].target == "Yes"
+    // An unclosed tick run is not a code span: only the ticks are skipped.
+    let unclosed = "`[[Still]]"
+    assert parse_links(unclosed).len() == 1
+    assert parse_links(unclosed)[0].target == "Still"
+    // A backtick run of a different length inside a span does not close it.
+    assert parse_links("``a ` [[No]]`` [[Yes]]").len() == 1
+}
+
+test "fenced blocks use matching marker and run length" {
+    let backtick = "```\n[[No]]\n```\n[[Yes]]\n"
+    assert parse_links(backtick).len() == 1
+    let tilde = "~~~\n[[No]]\n~~~\n[[Yes]]\n"
+    assert parse_links(tilde).len() == 1
+    // A longer closing run does not close a three-marker fence under these rules.
+    let mismatch = "```\n[[No]]\n````\n[[StillFenced]]\n"
+    assert parse_links(mismatch).len() == 0
+    // Closing fence with indentation and trailing spaces works.
+    let indented = "  ```\n[[No]]\n   ```   \n[[Yes]]\n"
+    let links = parse_links(indented)
+    assert links.len() == 1 && links[0].target == "Yes"
+    // A fence opener is never parsed as inline content, even with a link on the line.
+    assert parse_links("```[[No]]\n").len() == 0
+    // An EOF inside a fence skips the rest.
+    assert parse_links("```\n[[No]]").len() == 0
+}
+
+test "invalid and whitespace forms" {
+    assert parse_links("[[]]").len() == 0
+    assert parse_links("[[|alias]]").len() == 0
+    assert parse_links("[[# ]]").len() == 0
+    assert parse_links("[[ # ]]").len() == 0
+    assert parse_links("[[unclosed").len() == 0
+    let links = parse_links("[[  Target  ]] [[Target.MD]] [[x.md.md]] [[A|  ]] [[A# Part ]] [[B|Alias|Extra]]")
+    assert links.len() == 6
+    assert links[0].target == "Target"
+    assert links[1].target == "Target"
+    assert links[2].target == "x.md"
+    assert links[3].target == "A" && links[3].alias is .None
+    assert links[4].target == "A" && expect_heading(links[4], "Part")
+    assert links[5].target == "B" && expect_alias(links[5], "Alias|Extra")
+}
+
+test "unicode and byte offsets" {
+    let src = "é [[Café#Thé|label]]"
+    let links = parse_links(src)
+    assert links.len() == 1
+    assert links[0].start == 3
+    assert links[0].end == src.len()
+    assert links[0].target == "Café"
+    assert expect_heading(links[0], "Thé")
+    assert src[links[0].start..links[0].end] == "[[Café#Thé|label]]"
+    assert std.text.is_char_boundary(src, links[0].start)
+    assert std.text.is_char_boundary(src, links[0].end)
+}
+
+test "CRLF, empty source and no links" {
+    let src = "a\r\n[[X]]\r\n"
+    let links = parse_links(src)
+    assert links.len() == 1
+    assert links[0].start == 3 && links[0].end == 8
+    assert links[0].target == "X"
+    assert parse_links("").len() == 0
+    assert parse_links("just words").len() == 0
+}
+
+test "labels and label_or" {
+    let alias_link = parse_links("[[Target| shown ]]")[0]
+    assert alias_link.label() == "shown"
+    assert alias_link.label_or("fallback") == "shown"
+    let target_link = parse_links("[[Target]]")[0]
+    assert target_link.label() == "Target"
+    let heading_link = parse_links("[[#Local]]")[0]
+    assert heading_link.label() == "Local"
+    let empty = WikiLink { start: 0, end: 4, target: "", heading: .None, alias: .None }
+    assert empty.label() == ""
+    assert empty.label_or("Link this note") == "Link this note"
+}

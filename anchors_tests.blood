@@ -1,0 +1,127 @@
+//! Unit tests for completion queries, ATX headings and block-reference anchors.
+
+namespace wikilink
+
+priv fn expect_pair(src: str, caret: u64, offset: u64, query: str) -> bool {
+    if unclosed_link(src, caret) is .Some(found) {
+        found.0 == offset && found.1 == query
+    } else {
+        false
+    }
+}
+
+priv fn expect_some_offset(got: Option<u64>, want: Option<u64>) -> bool {
+    if got is .Some(offset) && want is .Some(expected) {
+        offset == expected
+    } else {
+        got is .None && want is .None
+    }
+}
+
+priv fn find_test(source: str, needle: str) -> u64 {
+    if find_from(source, 0, needle) is .Some(at) { at } else { 999999 }
+}
+
+test "unclosed link detects query and ignores code and closed links" {
+    let src = "text [[ind"
+    assert expect_pair(src, src.len(), 5, "ind")
+    let src2 = "[[Done]] then [[in"
+    assert expect_pair(src2, src2.len(), 14, "in")
+    let code = "`[[Not` and [[Yes"
+    assert expect_pair(code, code.len(), 12, "Yes")
+    let fenced = "```\n[[Fenced\n```\n[[Open"
+    assert expect_pair(fenced, fenced.len(), 17, "Open")
+    assert unclosed_link("```\n[[Fenced", 13) is .None
+    assert unclosed_link("```[[Fence opener", 19) is .None
+    assert unclosed_link("[[Note#Head", 12) is .None
+    assert unclosed_link("[[Note|Alias", 13) is .None
+    assert unclosed_link("[[Open\nplain", 12) is .None
+    assert unclosed_link(r"\[[No", 6) is .None
+}
+
+test "unclosed link caret bounds and utf-8 boundaries" {
+    let src = "é[[x"
+    assert unclosed_link(src, 1) is .None
+    assert unclosed_link(src, 2) is .None
+    assert expect_pair(src, 4, 2, "")
+    assert expect_pair(src, 5, 2, "x")
+    assert expect_pair(src, 6, 2, "x")
+    let multi = "[[One]] tail [[Two"
+    assert expect_pair(multi, multi.len(), 13, "Two")
+    assert unclosed_link("[[x", 2) is .Some(entry) && entry.0 == 0 && entry.1 == ""
+}
+
+test "headings find ATX lines outside fences case-insensitively" {
+    let src = "# Top\n\ntext\n\n## Second ##\n\n```\n# Not\n```\n"
+    assert expect_some_offset(heading_offset(src, "top"), .Some(0))
+    assert expect_some_offset(heading_offset(src, "Second"), .Some(13))
+    assert heading_offset(src, "not") is .None
+    assert heading_offset(src, "absent") is .None
+    let all = headings(src)
+    assert all.len() == 2
+    assert all[1].0 == 13 && all[1].1 == "Second"
+    let csharp = headings("## C#\n")
+    assert csharp.len() == 1 && csharp[0].1 == "C#"
+    assert headings("#\n").len() == 0
+}
+
+test "heading forms and closing hash rules" {
+    assert headings("Title\n====\n").len() == 0
+    assert headings("####### seven\n").len() == 0
+    assert headings("#NoSpace\n").len() == 0
+    assert headings("#\tTabbed\n").len() == 0
+    let forms = headings("# A\n## B ##\n### C ###\n### C ### extra\n#### D #\n")
+    assert forms.len() == 5
+    assert forms[0].1 == "A"
+    assert forms[1].1 == "B"
+    assert forms[2].1 == "C"
+    assert forms[3].1 == "C ### extra"
+    assert forms[4].1 == "D"
+    assert expect_some_offset(heading_offset("# Café\n", "café"), .Some(0))
+    assert heading_offset("# CAFÉ\n", "café") is .None
+    assert expect_some_offset(heading_offset("### Title ###\n", "title"), .Some(0))
+}
+
+test "block ids jump to lines and skip fences" {
+    let src = "A paragraph ^alpha\n\n- [ ] Fix the sync bug ^card-7f2\n\nquoted line\n\n^alone\n"
+    assert expect_some_offset(block_offset(src, "alpha"), .Some(0))
+    assert expect_some_offset(block_offset(src, "^alpha"), .Some(0))
+    let card = find_test(src, "- [ ]")
+    assert expect_some_offset(block_offset(src, "card-7f2"), .Some(card))
+    assert expect_some_offset(jump_offset(src, "^card-7f2"), .Some(card))
+    let quoted = find_test(src, "quoted line")
+    assert expect_some_offset(block_offset(src, "alone"), .Some(quoted))
+    assert block_offset(src, "card") is .None
+    assert block_offset(src, "nope") is .None
+    assert block_offset(src, "") is .None
+    let fenced = "```\ntext ^hidden\n```\nreal ^hidden\n"
+    assert expect_some_offset(block_offset(fenced, "hidden"), .Some(find_test(fenced, "real")))
+    assert expect_some_offset(jump_offset("# Top\n", "Top"), .Some(0))
+    assert jump_offset("# Top\n", "^missing") is .None
+}
+
+test "block anchor forms and standalone previous line" {
+    assert valid_block_id("abc-123")
+    assert valid_block_id("-")
+    assert !valid_block_id("")
+    assert !valid_block_id("a_b")
+    assert !valid_block_id("a b")
+    assert !valid_block_id("é")
+    let src = "para\n\n\n^id\n"
+    let anchors = block_anchors(src)
+    assert anchors.len() == 1
+    assert anchors[0].0 == 0 && anchors[0].1 == "id"
+    let only = "^id\n"
+    let only_anchors = block_anchors(only)
+    assert only_anchors.len() == 1 && only_anchors[0].0 == 0
+    let trailing = "a ^good ^bad!"
+    assert block_anchors(trailing).len() == 0
+    let multi = "a ^bad! ^good-id"
+    let multi_anchors = block_anchors(multi)
+    assert multi_anchors.len() == 1 && multi_anchors[0].1 == "good-id"
+    let fenced = "~~~\nline ^no\n~~~\nreal ^yes\n"
+    let fa = block_anchors(fenced)
+    assert fa.len() == 1 && fa[0].1 == "yes" && fa[0].0 == find_test(fenced, "real")
+    assert block_offset(trailing, "good-id") is .None
+    assert expect_some_offset(block_offset(multi, "good-id"), .Some(0))
+}

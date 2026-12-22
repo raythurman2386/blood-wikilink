@@ -1,0 +1,242 @@
+//! Property-based tests for `wikilink` using `pkg/verify`'s shrinking `std.Tape` engine.
+//!
+//! The properties cover arbitrary generated Markdown fragments, arbitrary valid UTF-8, fence
+//! and inline-code isolation, offset/range invariants, heading/anchor lookup consistency and
+//! well-formed link round-trips.
+
+namespace wikilink
+
+priv fn check_link_invariants(source: str, link: WikiLink, previous_end: u64) -> bool {
+    if link.start < previous_end || link.end > source.len() { return false }
+    if link.end - link.start < 4 { return false }
+    if !std.text.is_char_boundary(source, link.start) { return false }
+    if !std.text.is_char_boundary(source, link.end) { return false }
+    if source.byte(link.start) != 91 || source.byte(link.start + 1) != 91 { return false }
+    if source.byte(link.end - 2) != 93 || source.byte(link.end - 1) != 93 { return false }
+    if link.heading is .Some(heading) && heading.len() == 0 { return false }
+    if link.alias is .Some(alias) && alias.len() == 0 { return false }
+    if link.target.len() == 0 && link.heading is .None { return false }
+    if link.target.len() >= 3 && ends_with_md_ci(link.target) { return false }
+    true
+}
+
+priv fn check_doc_invariants(source: str) -> bool {
+    let links = parse_links(source)
+    let previous_end: u64 = 0
+    for link in links {
+        if !check_link_invariants(source, link, previous_end) { return false }
+        previous_end = link.end
+    }
+    true
+}
+
+priv fn check_heading_invariants(source: str) -> bool {
+    let found = headings(source)
+    for entry in found {
+        let offset = entry.0
+        let text = entry.1
+        if offset >= source.len() { return false }
+        if text.len() == 0 { return false }
+        if offset > 0 && source.byte(offset - 1) != 10 { return false }
+        let line_end = {
+            let i = offset
+            while i < source.len() && source.byte(i) != 10 { i += 1 }
+            i
+        }
+        let line = source[offset..line_end]
+        let trimmed = line.trim_start()
+        if trimmed.len() == 0 || trimmed.byte(0) != 35 { return false }
+        let matched = heading_offset(source, text)
+        if matched is .Some(first) && first > offset { return false }
+        if matched is .None { return false }
+    }
+    true
+}
+
+priv fn check_anchor_invariants(source: str) -> bool {
+    let anchors = block_anchors(source)
+    for entry in anchors {
+        let offset = entry.0
+        let id = entry.1
+        if offset >= source.len() { return false }
+        if !valid_block_id(id) { return false }
+        let looked = block_offset(source, id)
+        if looked is .Some(first) && first > offset { return false }
+        if looked is .None { return false }
+        let jumped = jump_offset(source, "^$id")
+        if jumped is .None { return false }
+    }
+    true
+}
+
+priv fn check_unclosed_at(source: str, caret: u64) -> bool {
+    if !std.text.is_char_boundary(source, caret) {
+        return unclosed_link(source, caret) is .None
+    }
+    if unclosed_link(source, caret) is .Some(entry) {
+        let offset = entry.0
+        let query = entry.1
+        if offset + 2 > source.len() { return false }
+        if source.byte(offset) != 91 || source.byte(offset + 1) != 91 { return false }
+        if offset + 2 + query.len() != caret { return false }
+        if query.contains("#") || query.contains("|") || query.contains("]") { return false }
+        if query.contains("\n") { return false }
+        if source[offset + 2..caret] != query { return false }
+    }
+    true
+}
+
+priv fn check_unclosed_invariant(source: str) -> bool {
+    check_unclosed_at(source, source.len())
+}
+
+test "arbitrary generated Markdown fragments preserve link invariants" {
+    verify.property(
+        name: "parse_links_generated_fragments",
+        seed: 0x6d64_7769_6b69_6c01u64,
+        trials: 240u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let pieces: [str; 27] = [
+            "[[", "]]", "|", "#", ".md", ".MD", "`", "``", "```", "~~~", "\\",
+            " ", "\n", "\r\n", "\t", "a", "Target", "é", "日本", "^id", " ^card-1",
+            "# Head", "## Sub ##", "- [ ]", "x", "]", "[",
+        ]
+        let count = t.pick(28u64)
+        let doc = ""
+        for _i in 0..count {
+            let index = t.pick(pieces.len())
+            doc.push(pieces[index].clone())
+        }
+        check_doc_invariants(doc)
+    }
+}
+
+test "arbitrary valid UTF-8 never traps and keeps link invariants" {
+    verify.property(
+        name: "parse_links_arbitrary_utf8",
+        seed: 0x6d64_7769_6b69_6c02u64,
+        trials: 160u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let text = t.utf8(128u64)
+        check_doc_invariants(text)
+    }
+}
+
+priv fn safe_word(mut t: std.Tape) -> str {
+    let words: [str; 6] = ["a", "Target", "Note", "Café", "n-d", "doc1"]
+    words[t.pick(words.len())].clone()
+}
+
+test "fenced and inline code suppress generated links" {
+    verify.property(
+        name: "parse_links_code_isolation",
+        seed: 0x6d64_7769_6b69_6c03u64,
+        trials: 160u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let word = safe_word(mut t)
+        let fences: [str; 4] = ["```", "````", "~~~", "~~~~"]
+        let fence = fences[t.pick(fences.len())].clone()
+        let ticks: [str; 3] = ["`", "``", "```"]
+        let tick = ticks[t.pick(ticks.len())].clone()
+        let fenced = "$fence\n[[$word]]\n$fence\n"
+        let inline = "$tick[[$word]]$tick\n"
+        let escaped = "\\[[$word]]\n"
+        let outside = "$fence\n[[$word]]\n$fence\n[[$word]]\n$inline$escaped"
+        if parse_links(fenced).len() != 0 { return false }
+        if parse_links(inline).len() != 0 { return false }
+        if parse_links(escaped).len() != 0 { return false }
+        let links = parse_links(outside)
+        links.len() == 1 && links[0].target == word
+    }
+}
+
+test "generated headings and block anchors stay consistent" {
+    verify.property(
+        name: "headings_and_blocks_generated",
+        seed: 0x6d64_7769_6b69_6c04u64,
+        trials: 160u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let pieces: [str; 15] = [
+            "# Top", "## Sub ##", "### Café ###", "#### C#", "```", "~~~",
+            "text", "A paragraph ^alpha", " ^card-7f2", " ^bad!",
+            "^alone", "", " ", "\\[[No]]", "[[Target]]",
+        ]
+        let count = t.pick(24u64)
+        let doc = ""
+        for _i in 0..count {
+            let index = t.pick(pieces.len())
+            doc.push(pieces[index].clone())
+            doc.push("\n")
+        }
+        if !check_heading_invariants(doc) { return false }
+        if !check_anchor_invariants(doc) { return false }
+        check_unclosed_invariant(doc)
+    }
+}
+
+priv fn checked_well_formed_link(mut t: std.Tape) -> bool {
+    let targets: [str; 6] = ["Note", "A.B", "Café", "n-d", "x y", "wiki"]
+    let headings_pool: [str; 4] = ["Part", "Head 2", "Café", "Title"]
+    let aliases_pool: [str; 3] = ["the part", "label", "shown"]
+    let base = targets[t.pick(targets.len())].clone()
+    let use_md = t.bool()
+    let target_token = if use_md { "${base}.md" } else { base.clone() }
+    let expected_target = base
+
+    let has_heading = t.bool()
+    let heading = headings_pool[t.pick(headings_pool.len())].clone()
+    let has_alias = t.bool()
+    let alias = aliases_pool[t.pick(aliases_pool.len())].clone()
+
+    let inner = ""
+    inner.push(target_token)
+    if has_heading {
+        inner.push("#")
+        inner.push(heading)
+    }
+    if has_alias {
+        inner.push("|")
+        inner.push(alias)
+    }
+    let source = "pre [[$inner]] post"
+    let links = parse_links(source)
+    if links.len() != 1 { return false }
+    let link = links[0]
+    if link.target != expected_target { return false }
+    if has_heading {
+        if link.heading is .Some(got) { if got != heading { return false } } else { return false }
+    } else if link.heading is .Some(_) { return false }
+    if has_alias {
+        if link.alias is .Some(got) { if got != alias { return false } } else { return false }
+        return link.label() == alias
+    } else if link.alias is .Some(_) { return false }
+    link.label() == expected_target
+}
+
+test "well-formed links round-trip targets headings and aliases" {
+    verify.property(
+        name: "parse_links_round_trip_generated",
+        seed: 0x6d64_7769_6b69_6c05u64,
+        trials: 160u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        checked_well_formed_link(mut t)
+    }
+}
+
+test "unclosed link stays well-formed at arbitrary carets" {
+    verify.property(
+        name: "unclosed_link_arbitrary_caret",
+        seed: 0x6d64_7769_6b69_6c06u64,
+        trials: 160u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let text = t.utf8(128u64)
+        let caret = t.pick(text.len() + 1u64)
+        check_unclosed_at(text, caret)
+    }
+}

@@ -1,0 +1,229 @@
+//! Completion queries, ATX heading lookup and block-reference anchors, all fence-aware.
+//!
+//! Every returned offset is a byte offset into the original source. Fenced code blocks are
+//! skipped using the same rules as [`parse_links`](./wikilink.blood).
+
+namespace wikilink
+
+/// Find the `[[` opening an unterminated wikilink that contains `caret`.
+///
+/// Returns `(offset, query)` where `offset` is the byte offset of `[[` and `query` is the text
+/// between it and the caret. Returns `.None` when the caret is not on a UTF-8 boundary, is in
+/// a fenced code block or inline code span, is on a fence opener, is inside a closed `[[link]]`,
+/// or the query already contains `#`, `|` or `]`.
+pub fn unclosed_link(source: str, caret_at: u64) -> Option<(u64, str)> {
+    let caret = if caret_at > source.len() { source.len() } else { caret_at }
+    if !std.text.is_char_boundary(source, caret) { return .None }
+    let line_start: u64 = 0
+    let k: u64 = 0
+    while k < caret {
+        if source.byte(k) == 10 { line_start = k + 1 }
+        k += 1
+    }
+    if fence_state_before(source, line_start) is .Some(_) { return .None }
+    let prefix = source[line_start..caret]
+    if fence_open(prefix.trim_start()) is .Some(_) { return .None }
+    let start = if last_open_bracket(prefix) is .Some(at) { at } else { return .None }
+    let query = prefix[start + 2..prefix.len()]
+    if query.contains("#") || query.contains("|") || query.contains("]") || query.contains("\n") {
+        return .None
+    }
+    .Some((line_start + start, query.clone()))
+}
+
+/// The last unclosed `[[` in `prefix`, skipping escapes, inline code and complete links.
+priv fn last_open_bracket(prefix: str) -> Option<u64> {
+    let open: Option<u64> = .None
+    let i: u64 = 0
+    while i < prefix.len() {
+        let b = prefix.byte(i)
+        if b == 92 {
+            i += 1
+            if i < prefix.len() { i += utf8_len(prefix.byte(i)) }
+        } else if b == 96 {
+            let run = marker_run(prefix[i..prefix.len()], 96)
+            let after = i + run
+            if find_run(prefix, after, 96, run) is .Some(at) {
+                i = at + run
+            } else {
+                i += run
+            }
+        } else if b == 91 && i + 1 < prefix.len() && prefix.byte(i + 1) == 91 {
+            if find_from(prefix, i + 2, "]]") is .Some(at) {
+                i = at + 2
+                open = .None
+            } else {
+                open = .Some(i)
+                i += 2
+            }
+        } else {
+            i += utf8_len(b)
+        }
+    }
+    open
+}
+
+/// Whether `id` is a block id: non-empty letters, digits and dashes (ASCII).
+pub fn valid_block_id(id: str) -> bool {
+    if id.len() == 0 { return false }
+    let i: u64 = 0
+    while i < id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+/// The byte offset of the first ATX heading (`#`, `##`, …) matching `heading` ASCII
+/// case-insensitively, outside fenced code blocks.
+pub fn heading_offset(source: str, heading: str) -> Option<u64> {
+    let target = trim_heading_target(heading)
+    if target.len() == 0 { return .None }
+    for entry in headings(source) {
+        let offset = entry.0
+        let text = entry.1
+        if eq_ignore_ascii_case(text, target) {
+            return .Some(offset)
+        }
+    }
+    .None
+}
+
+/// Where a `[[note#fragment]]` link lands: `^id` is a block id, anything else a heading.
+pub fn jump_offset(source: str, fragment: str) -> Option<u64> {
+    let trimmed = fragment.trim()
+    if trimmed.len() > 0 && trimmed.byte(0) == 94 {
+        return block_offset(source, trimmed[1..trimmed.len()].clone())
+    }
+    heading_offset(source, trimmed)
+}
+
+/// The byte offset of the block named `id`, outside fenced code blocks.
+///
+/// `id` may be passed with or without leading `^`. A trailing ` ^id` anchors to its own line;
+/// a standalone `^id` line anchors to the previous non-blank content line.
+pub fn block_offset(source: str, id: str) -> Option<u64> {
+    let target = trim_block_target(id)
+    if !valid_block_id(target) { return .None }
+    for entry in block_anchors(source) {
+        let offset = entry.0
+        let found = entry.1
+        if found == target {
+            return .Some(offset)
+        }
+    }
+    .None
+}
+
+/// Every block id outside fenced code as `(anchor_offset, id)`, in source order.
+pub fn block_anchors(source: str) -> Vec<(u64, str)> {
+    let outside: Vec<(u64, str)> = []
+    let fence: Option<(u8, u64)> = .None
+    let pos: u64 = 0
+    while pos < source.len() {
+        let span = line_span(source, pos)
+        let line = source[pos..span.0]
+        let before = fence
+        fence = fence_step(fence, line)
+        if before is .None && fence is .None {
+            outside.push((pos, line.clone()))
+        }
+        pos = span.1
+    }
+    let out: Vec<(u64, str)> = []
+    let i: u64 = 0
+    while i < outside.len() {
+        let line_at = outside[i].0
+        let line = outside[i].1.clone()
+        if standalone_block_id(line) is .Some(id) {
+            let anchor: u64 = line_at
+            let j = i
+            while j > 0 {
+                j -= 1
+                if !outside[j].1.trim().is_empty() {
+                    anchor = outside[j].0
+                    break
+                }
+            }
+            out.push((anchor, id))
+        } else if trailing_block_id(line.trim_end()) is .Some(id) {
+            out.push((line_at, id))
+        }
+        i += 1
+    }
+    out
+}
+
+/// A line whose only text is `^id`.
+priv fn standalone_block_id(line: str) -> Option<str> {
+    let t = line.trim()
+    if t.len() < 2 || t.byte(0) != 94 { return .None }
+    let id = t[1..t.len()]
+    if valid_block_id(id) { .Some(id.clone()) } else { .None }
+}
+
+/// The ` ^id` at the end of a line, when `id` is a whole block id.
+priv fn trailing_block_id(trimmed: str) -> Option<str> {
+    if trimmed.len() < 3 { return .None }
+    let at: Option<u64> = .None
+    let i = trimmed.len()
+    while i >= 2 {
+        i -= 1
+        if trimmed.byte(i - 1) == 32 && trimmed.byte(i) == 94 {
+            at = .Some(i - 1)
+            break
+        }
+    }
+    if at is .Some(pos) {
+        let id = trimmed[pos + 2..trimmed.len()]
+        if valid_block_id(id) { return .Some(id.clone()) }
+    }
+    .None
+}
+
+/// Every top-level ATX heading outside fences as `(line_offset, text)`.
+///
+/// Leading hashes and an optional closing hash sequence are removed; text is not folded.
+pub fn headings(source: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let fence: Option<(u8, u64)> = .None
+    let pos: u64 = 0
+    while pos < source.len() {
+        let span = line_span(source, pos)
+        let line = source[pos..span.0]
+        let before = fence
+        fence = fence_step(fence, line)
+        if before is .None && fence is .None {
+            if atx_heading(line) is .Some(text) {
+                out.push((pos, text))
+            }
+        }
+        pos = span.1
+    }
+    out
+}
+
+/// The heading text of an ATX line (`## Title ##` → `Title`), or `.None`.
+priv fn atx_heading(line: str) -> Option<str> {
+    let trimmed = line.trim_start()
+    let n = trimmed.len()
+    let hashes: u64 = 0
+    while hashes < n && trimmed.byte(hashes) == 35 { hashes += 1 }
+    if hashes == 0 || hashes > 6 { return .None }
+    let rest = trimmed[hashes..n]
+    if rest.len() > 0 && rest.byte(0) != 32 { return .None }
+    let text0 = rest.trim()
+    if text0.len() == 0 { return .None }
+    let end = text0.len()
+    while end > 0 && text0.byte(end - 1) == 35 { end -= 1 }
+    let text = text0.clone()
+    if end != text0.len() {
+        let rest2 = text0[0..end]
+        if rest2.len() == 0 || rest2.trim_end().len() < rest2.len() {
+            text = rest2.trim_end().clone()
+        }
+    }
+    if text.len() == 0 { .None } else { .Some(text) }
+}

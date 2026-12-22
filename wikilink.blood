@@ -1,0 +1,258 @@
+//! Parsing for `[[target|alias]]`, `[[target#heading]]` and `[[#local]]` links.
+//!
+//! Mirrors Muninn's `wikilink` rules: links inside fenced code blocks and inline code are
+//! ignored, a backslash escapes the next character, targets strip one trailing `.md`
+//! (ASCII case-insensitive), and every link records its exact byte range in the source.
+
+namespace wikilink
+
+/// One wikilink occurrence in a note's source.
+///
+/// `start` is the byte offset of the opening `[[` and `end` is the byte offset just past the
+/// closing `]]`. `target` excludes the heading and a trailing `.md`; `heading` and `alias`
+/// are trimmed and never empty strings. An Obsidian embed `![[file]]` is returned like a
+/// link with `start` at the inner `[[`; the `!` is the byte at `start - 1`.
+@derive(std.Eq, std.Show)
+pub struct WikiLink {
+    pub start: u64
+    pub end: u64
+    pub target: str
+    pub heading: Option<str>
+    pub alias: Option<str>
+}
+
+/// The text a link shows: alias, else non-empty target, else heading, else the empty string.
+pub fn WikiLink.label(l: WikiLink) -> str {
+    if l.alias is .Some(alias) { return alias.clone() }
+    if l.target.len() > 0 { return l.target.clone() }
+    if l.heading is .Some(heading) { return heading.clone() }
+    ""
+}
+
+/// The label when non-empty, otherwise `fallback` (for example a localized "link this note").
+pub fn WikiLink.label_or(l: WikiLink, fallback: str) -> str {
+    let value = l.label()
+    if value.len() > 0 { value } else { fallback.clone() }
+}
+
+/// Parse every wikilink in `source`, skipping fenced code blocks and inline code spans.
+pub fn parse_links(source: str) -> Vec<WikiLink> {
+    let links: Vec<WikiLink> = []
+    let fence: Option<(u8, u64)> = .None
+    let pos: u64 = 0
+    while pos < source.len() {
+        let span = line_span(source, pos)
+        let content_end = span.0
+        let next = span.1
+        let line = source[pos..content_end]
+        if fence is .None && fence_open(line.trim_start()) is .None {
+            parse_inline(line, pos, mut links)
+        }
+        fence = fence_step(fence, line)
+        pos = next
+    }
+    links
+}
+
+/// The byte range `(content_end, next_offset)` of the line starting at `at`.
+///
+/// `content_end` excludes the trailing LF and one preceding CR; `next_offset` is past LF (or
+/// the end of the source for a final unterminated line).
+priv fn line_span(source: str, at: u64) -> (u64, u64) {
+    let nl = source.len()
+    let i = at
+    while i < source.len() {
+        if source.byte(i) == 10 {
+            nl = i
+            break
+        }
+        i += 1
+    }
+    let next = if nl < source.len() { nl + 1 } else { source.len() }
+    let content_end = if nl > at && source.byte(nl - 1) == 13 { nl - 1 } else { nl }
+    (content_end, next)
+}
+
+/// Count how many bytes of `line` at the start equal `marker`.
+priv fn marker_run(line: str, marker: u8) -> u64 {
+    let count: u64 = 0
+    while count < line.len() && line.byte(count) == marker { count += 1 }
+    count
+}
+
+/// An opening fence line is three or more backticks or tildes at the start of `line`.
+priv fn fence_open(line: str) -> Option<(u8, u64)> {
+    if line.len() == 0 { return .None }
+    let marker = line.byte(0)
+    if marker != 96 && marker != 126 { return .None }
+    let run = marker_run(line, marker)
+    if run >= 3 { .Some((marker, run)) } else { .None }
+}
+
+/// Advance one line's fence state: close the open fence or open a new one.
+priv fn fence_step(fence: Option<(u8, u64)>, line: str) -> Option<(u8, u64)> {
+    let trimmed = line.trim_start()
+    if fence is .Some((marker, run)) {
+        let count = marker_run(trimmed, marker)
+        if count >= run && trimmed[run..trimmed.len()].trim().len() == 0 {
+            .None
+        } else {
+            fence
+        }
+    } else if fence_open(trimmed) is .Some(opened) {
+        .Some(opened)
+    } else {
+        .None
+    }
+}
+
+/// Apply fence state across `source[0..upto]` line by line.
+priv fn fence_state_before(source: str, upto: u64) -> Option<(u8, u64)> {
+    let fence: Option<(u8, u64)> = .None
+    let pos: u64 = 0
+    while pos < upto {
+        let span = line_span(source, pos)
+        let line = source[pos..span.0]
+        fence = fence_step(fence, line)
+        pos = span.1
+    }
+    fence
+}
+
+/// Whether `hay` contains `needle` starting at or after byte offset `from`.
+priv fn find_from(hay: str, from: u64, needle: str) -> Option<u64> {
+    if needle.len() == 0 {
+        if from <= hay.len() { return .Some(from) } else { return .None }
+    }
+    let i = from
+    while i + needle.len() <= hay.len() {
+        let j: u64 = 0
+        while j < needle.len() && hay.byte(i + j) == needle.byte(j) { j += 1 }
+        if j == needle.len() { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Absolute byte offset of the next run of exactly `run` `marker` bytes at or after `from`.
+priv fn find_run(hay: str, from: u64, marker: u8, run: u64) -> Option<u64> {
+    let i = from
+    while i < hay.len() {
+        if hay.byte(i) == marker {
+            let start = i
+            while i < hay.len() && hay.byte(i) == marker { i += 1 }
+            if i - start == run { return .Some(start) }
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// UTF-8 scalar width from its leading byte (valid input only).
+priv fn utf8_len(b: u8) -> u64 {
+    if b < 0x80 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+}
+
+/// ASCII case-insensitive suffix test for `.md`.
+priv fn ends_with_md_ci(s: str) -> bool {
+    if s.len() < 3 { return false }
+    let n = s.len()
+    let a = s.byte(n - 3)
+    let b = s.byte(n - 2)
+    let c = s.byte(n - 1)
+    let b_lower = if b >= 65 && b <= 90 { b + 32 } else { b }
+    let c_lower = if c >= 65 && c <= 90 { c + 32 } else { c }
+    a == 46 && b_lower == 109 && c_lower == 100
+}
+
+/// ASCII-only case-insensitive equality (non-ASCII bytes must match exactly).
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 65 && x <= 90 { x + 32 } else { x }
+        let ly = if y >= 65 && y <= 90 { y + 32 } else { y }
+        if lx != ly { return false }
+        i += 1
+    }
+    true
+}
+
+/// Remove all leading `#`, then trim both ends (used for heading lookups).
+priv fn trim_heading_target(s: str) -> str {
+    let t = s.trim()
+    let i: u64 = 0
+    while i < t.len() && t.byte(i) == 35 { i += 1 }
+    let rest = t[i..t.len()]
+    rest.trim().clone()
+}
+
+/// Remove leading `^` characters, then trim both ends (used for block-id lookups).
+priv fn trim_block_target(s: str) -> str {
+    let t = s.trim()
+    let i: u64 = 0
+    while i < t.len() && t.byte(i) == 94 { i += 1 }
+    let rest = t[i..t.len()]
+    rest.trim().clone()
+}
+
+/// Parse every wikilink occurrence on one line into `out`, using `base` as its source offset.
+priv fn parse_inline(line: str, base: u64, mut out: Vec<WikiLink>) {
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == 92 {
+            i += 1
+            if i < line.len() { i += utf8_len(line.byte(i)) }
+        } else if b == 96 {
+            let run = marker_run(line[i..line.len()], 96)
+            let after = i + run
+            if find_run(line, after, 96, run) is .Some(at) {
+                i = at + run
+            } else {
+                i += run
+            }
+        } else if b == 91 && i + 1 < line.len() && line.byte(i + 1) == 91 {
+            if find_from(line, i + 2, "]]") is .Some(at) {
+                let inner = line[i + 2..at]
+                if parse_one(inner, base + i, base + at + 2) is .Some(link) {
+                    out.push(link)
+                }
+                i = at + 2
+            } else {
+                i += 1
+            }
+        } else {
+            i += utf8_len(b)
+        }
+    }
+}
+
+/// Parse the inner text of one `[[...]]` occurrence.
+priv fn parse_one(inner: str, start: u64, end: u64) -> Option<WikiLink> {
+    let left = inner
+    let alias: Option<str> = .None
+    if find_from(inner, 0, "|") is .Some(pipe) {
+        left = inner[0..pipe]
+        let text = inner[pipe + 1..inner.len()].trim()
+        if text.len() > 0 { alias = .Some(text.clone()) }
+    }
+    let target_part = left
+    let heading: Option<str> = .None
+    if find_from(left, 0, "#") is .Some(hash) {
+        target_part = left[0..hash]
+        let text = left[hash + 1..left.len()].trim()
+        if text.len() > 0 { heading = .Some(text.clone()) }
+    }
+    let target = target_part.trim().clone()
+    if ends_with_md_ci(target) {
+        target = target[0..target.len() - 3].clone()
+    }
+    if target.len() == 0 && heading is .None {
+        return .None
+    }
+    .Some(WikiLink { start, end, target, heading, alias })
+}

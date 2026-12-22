@@ -1,0 +1,95 @@
+//! Parity tests pinned against Muninn's Rust `wikilink` module and fuzz corpus fixtures.
+
+namespace wikilink
+
+test "muninn links corpus fixture" {
+    let src = "# Welcome\n\nSee [[Getting Started]] and [[Welcome#Setup|the setup]].\nAn unresolved [[Missing Note]] and a local [[#Heading]].\n"
+    assert src.len() == 125
+    let links = parse_links(src)
+    assert links.len() == 4
+    assert links[0].start == 15 && links[0].end == 34
+    assert links[0].target == "Getting Started"
+    assert links[0].heading is .None && links[0].alias is .None
+    assert links[0].label() == "Getting Started"
+    assert src[links[0].start..links[0].end] == "[[Getting Started]]"
+    assert links[1].start == 39 && links[1].end == 66
+    assert links[1].target == "Welcome"
+    assert links[1].heading == .Some("Setup")
+    assert links[1].alias == .Some("the setup")
+    assert links[1].label() == "the setup"
+    assert links[2].start == 82 && links[2].end == 98
+    assert links[2].target == "Missing Note"
+    assert links[3].start == 111 && links[3].end == 123
+    assert links[3].target == ""
+    assert links[3].heading == .Some("Heading")
+    assert links[3].label() == "Heading"
+    let found = headings(src)
+    assert found.len() == 1 && found[0].0 == 0 && found[0].1 == "Welcome"
+    assert block_anchors(src).len() == 0
+    assert unclosed_link(src, 125) is .None
+}
+
+test "muninn headings corpus fixture" {
+    let src = "# Title\n\n## Section ##\n\n```\n[[not a link]]\n# not a heading\n```\n\n### Deeper ###\n\nBody with `[[inline code]]` and a block anchor. ^block1\n"
+    assert src.len() == 136
+    assert parse_links(src).len() == 0
+    let found = headings(src)
+    assert found.len() == 3
+    assert found[0].0 == 0 && found[0].1 == "Title"
+    assert found[1].0 == 9 && found[1].1 == "Section"
+    assert found[2].0 == 64 && found[2].1 == "Deeper"
+    assert heading_offset(src, "title") == .Some(0)
+    assert heading_offset(src, "deeper") == .Some(64)
+    let anchors = block_anchors(src)
+    assert anchors.len() == 1 && anchors[0].0 == 80 && anchors[0].1 == "block1"
+    assert block_offset(src, "block1") == .Some(80)
+    assert unclosed_link(src, 136) is .None
+    assert unclosed_link(src, 68) is .None
+}
+
+test "muninn unclosed corpus fixture" {
+    let src = "Text before [[Open a link\nand a second [[Closed]] one.\n"
+    assert src.len() == 55
+    let links = parse_links(src)
+    assert links.len() == 1
+    assert links[0].start == 39 && links[0].end == 49
+    assert links[0].target == "Closed"
+    assert unclosed_link(src, 55) is .None
+    assert unclosed_link(src, 27) is .None
+}
+
+test "embed markers and README embedding example" {
+    let src = "![[pic.png]] and ![[Plan.excalidraw|the plan]] and [[Note]]"
+    assert src.len() == 59
+    let links = parse_links(src)
+    assert links.len() == 3
+    assert links[0].start == 1 && links[0].end == 12 && links[0].target == "pic.png"
+    assert src.byte(links[0].start - 1) == 33
+    assert links[1].start == 18 && links[1].end == 46
+    assert links[1].target == "Plan.excalidraw"
+    assert src.byte(links[1].start - 1) == 33
+    assert links[1].alias == .Some("the plan") && links[1].label() == "the plan"
+    assert links[2].start == 51 && links[2].end == 59 && links[2].target == "Note"
+    assert src.byte(links[2].start - 1) == 32
+    let readme = parse_links("![[pic.png]] and [[Note|shown]]")
+    assert readme.len() == 2
+    assert readme[0].start == 1 && readme[0].target == "pic.png"
+    assert readme[1].start == 17 && readme[1].target == "Note"
+}
+
+test "CRLF block anchors and escaped UTF-8 parity" {
+    let crlf = "A ^alpha\r\n\r\n^alone\r\n"
+    assert crlf.len() == 20
+    let anchors = block_anchors(crlf)
+    assert anchors.len() == 2
+    assert anchors[0].0 == 0 && anchors[0].1 == "alpha"
+    assert anchors[1].0 == 0 && anchors[1].1 == "alone"
+    assert block_offset(crlf, "alone") == .Some(0)
+    let escaped = r"\é[[No]] \\[[Yes]] \\[[Café]]"
+    assert escaped.len() == 31
+    let links = parse_links(escaped)
+    assert links.len() == 3
+    assert links[0].start == 3 && links[0].target == "No"
+    assert links[1].start == 12 && links[1].target == "Yes"
+    assert links[2].start == 22 && links[2].end == 31 && links[2].target == "Café"
+}
