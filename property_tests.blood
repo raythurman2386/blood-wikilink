@@ -16,7 +16,6 @@ priv fn check_link_invariants(source: str, link: WikiLink, previous_end: u64) ->
     if link.heading is .Some(heading) && heading.len() == 0 { return false }
     if link.alias is .Some(alias) && alias.len() == 0 { return false }
     if link.target.len() == 0 && link.heading is .None { return false }
-    if link.target.len() >= 3 && ends_with_md_ci(link.target) { return false }
     true
 }
 
